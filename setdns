@@ -8,7 +8,7 @@ set -euo pipefail
 # ─── CONFIG ────────────────────────────────────────────────────────────────────
 UNIFI_HOST="https://10.0.0.1" # Your UniFi controller IP
 UNIFI_SITE="88f7af54-98f8-306a-a1c7-c9349722b1f6"
-PIHOLE_HOST="http://10.0.1.5" # Pi-hole IP
+PIHOLE_HOST="http://10.0.10.10" # Pi-hole IP
 SECRETS_FILE="${DNS_SECRETS_FILE:-$HOME/bin/secrets.env}"
 
 if [[ ! -r "$SECRETS_FILE" ]]; then

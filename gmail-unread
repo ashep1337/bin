@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""Gmail unread helper for the Quickshell bar. Always prints one line of JSON.
+
+Credentials come from ~/.config/quickshell/gmail.conf, which must be mode 600:
+
+    user = you@gmail.com
+    password = abcdefghijklmnop
+
+The password is a Google App Password (Account -> Security -> 2-Step
+Verification -> App passwords), NOT your account password. App passwords
+require 2FA to be enabled and may be disabled on Workspace-managed accounts.
+
+Usage:
+    gmail-unread                 list unread: count + recent headers
+    gmail-unread body <uid>      full plain-text body of one message
+
+List output:
+    {"count": 3, "messages": [{"uid": "412", "from": "...", "subject": "...",
+                               "date": "...", "msgid": "..."}, ...]}
+    (count is the true unread total; messages is capped at PREVIEW_COUNT)
+Body output:
+    {"uid": "412", "from": "...", "subject": "...", "date": "...",
+     "msgid": "...", "body": "..."}
+Failure (either mode):
+    {"error": "description"}
+
+Nothing here ever sets the \\Seen flag — every fetch uses BODY.PEEK, so
+reading a message in the bar leaves it unread in Gmail. UIDs are used rather
+than sequence numbers because sequence numbers shift as the mailbox changes,
+which would make the uid handed to `body` point at the wrong message.
+
+Exit code is always 0 — the caller reads the JSON to distinguish states.
+"""
+
+import email
+import email.header
+import email.utils
+import html
+import imaplib
+import json
+import os
+import re
+import socket
+import sys
+
+CONFIG = os.path.expanduser("~/.config/quickshell/gmail.conf")
+HOST = "imap.gmail.com"
+MAILBOX = "INBOX"
+PREVIEW_COUNT = 40      # how many unread messages to list; one batched fetch
+BODY_LIMIT = 20000      # characters; a runaway newsletter shouldn't stall the UI
+TIMEOUT = 20            # seconds; keeps a dead network from hanging the widget
+
+
+def emit(obj):
+    print(json.dumps(obj, separators=(",", ":")))
+    sys.exit(0)
+
+
+def read_config(path):
+    """Parse `key = value` lines. Returns (user, password)."""
+    if not os.path.exists(path):
+        emit({"error": "no config at " + path})
+
+    # Refuse to read a world- or group-readable credentials file.
+    if os.stat(path).st_mode & 0o077:
+        emit({"error": "config is not mode 600 (chmod 600 " + path + ")"})
+
+    values = {}
+    with open(path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            values[key.strip().lower()] = val.strip()
+
+    user = values.get("user", "")
+    password = values.get("password", "")
+    if not user or not password:
+        emit({"error": "config needs both user and password"})
+    # App passwords are often pasted with the spaces Google displays
+    return user, password.replace(" ", "")
+
+
+def decode_header_value(raw):
+    """MIME-decode a header into a plain string, tolerating junk encodings."""
+    if not raw:
+        return ""
+    out = []
+    for chunk, charset in email.header.decode_header(raw):
+        if isinstance(chunk, bytes):
+            try:
+                out.append(chunk.decode(charset or "utf-8", errors="replace"))
+            except LookupError:
+                out.append(chunk.decode("utf-8", errors="replace"))
+        else:
+            out.append(chunk)
+    return re.sub(r"\s+", " ", "".join(out)).strip()
+
+
+def sender_name(raw):
+    """Prefer the display name over the address: 'Alice' not 'a@example.com'."""
+    value = decode_header_value(raw)
+    name, addr = email.utils.parseaddr(value)
+    return name or addr or value
+
+
+def pretty_date(raw):
+    """'Mon 14:32' style, or the raw header if it won't parse."""
+    value = decode_header_value(raw)
+    try:
+        dt = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return value
+    if dt is None:
+        return value
+    try:
+        return dt.astimezone().strftime("%a %H:%M")
+    except (ValueError, OSError):
+        return dt.strftime("%a %H:%M")
+
+
+def headers_of(msg, uid):
+    return {
+        "uid": uid,
+        "from": sender_name(msg.get("From")),
+        "subject": decode_header_value(msg.get("Subject")) or "(no subject)",
+        "date": pretty_date(msg.get("Date")),
+        "msgid": (msg.get("Message-ID") or "").strip().strip("<>"),
+    }
+
+
+def html_to_text(raw):
+    """Crude but adequate: drop script/style, turn breaks into newlines,
+    strip the remaining tags, unescape entities."""
+    text = re.sub(r"(?is)<(script|style).*?</\1>", " ", raw)
+    text = re.sub(r"(?i)<br\s*/?>", "\n", text)
+    text = re.sub(r"(?i)</p\s*>", "\n\n", text)
+    text = re.sub(r"(?i)</(div|tr|li|h[1-6])\s*>", "\n", text)
+    text = re.sub(r"(?s)<[^>]+>", "", text)
+    return html.unescape(text)
+
+
+def payload_text(part):
+    """Decode one MIME part to str, guessing the charset when it lies."""
+    raw = part.get_payload(decode=True)
+    if raw is None:
+        return ""
+    charset = part.get_content_charset() or "utf-8"
+    try:
+        return raw.decode(charset, errors="replace")
+    except LookupError:
+        return raw.decode("utf-8", errors="replace")
+
+
+def extract_body(msg):
+    """Prefer text/plain; fall back to de-tagged text/html. Attachments are
+    skipped — a Content-Disposition of attachment is never the body."""
+    plain, rich = [], []
+    for part in msg.walk():
+        if part.is_multipart():
+            continue
+        disposition = str(part.get("Content-Disposition") or "")
+        if "attachment" in disposition.lower():
+            continue
+        ctype = part.get_content_type()
+        if ctype == "text/plain":
+            plain.append(payload_text(part))
+        elif ctype == "text/html":
+            rich.append(payload_text(part))
+
+    text = "\n".join(plain).strip() or html_to_text("\n".join(rich)).strip()
+    # Collapse the runs of blank lines that HTML conversion leaves behind
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    text = "\n".join(line.rstrip() for line in text.split("\n")).strip()
+    if len(text) > BODY_LIMIT:
+        text = text[:BODY_LIMIT] + "\n\n[truncated]"
+    return text or "(no readable text in this message)"
+
+
+def connect():
+    user, password = read_config(CONFIG)
+    socket.setdefaulttimeout(TIMEOUT)
+    try:
+        conn = imaplib.IMAP4_SSL(HOST)
+    except Exception as exc:
+        emit({"error": "connect failed: " + str(exc)})
+    try:
+        conn.login(user, password)
+    except imaplib.IMAP4.error:
+        emit({"error": "login rejected — check the app password"})
+    return conn
+
+
+def list_unread(conn):
+    conn.select(MAILBOX, readonly=True)
+    status, data = conn.uid("search", None, "UNSEEN")
+    if status != "OK":
+        emit({"error": "search failed"})
+
+    uids = data[0].split()
+    result = {"count": len(uids), "messages": []}
+    if not uids:
+        emit(result)
+
+    # Newest last in the search result, so take the tail and reverse it.
+    wanted = list(reversed(uids[-PREVIEW_COUNT:]))
+
+    # One FETCH for the whole set rather than one per message. At 40 messages
+    # that is the difference between a single round trip and forty, which is
+    # what made the old cap of 8 necessary.
+    uid_set = b",".join(wanted).decode()
+    status, fetched = conn.uid(
+        "fetch", uid_set,
+        "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])"
+    )
+    if status != "OK":
+        emit({"error": "fetch failed"})
+
+    # The response interleaves (prefix, headers) tuples with stray b')'
+    # separators. The prefix carries the UID, which is the only reliable way
+    # to match a header block back to its message — response order is not
+    # guaranteed to match the order we asked in.
+    by_uid = {}
+    for item in fetched:
+        if not isinstance(item, tuple):
+            continue
+        prefix = item[0].decode("utf-8", errors="replace")
+        match = re.search(r"UID (\d+)", prefix)
+        if not match:
+            continue
+        uid = match.group(1)
+        by_uid[uid] = email.message_from_bytes(item[1])
+
+    for uid in wanted:
+        uid = uid.decode()
+        msg = by_uid.get(uid)
+        if msg is not None:
+            result["messages"].append(headers_of(msg, uid))
+
+    emit(result)
+
+
+def fetch_body(conn, uid):
+    conn.select(MAILBOX, readonly=True)
+    # BODY.PEEK[] pulls the whole message without setting \Seen
+    status, fetched = conn.uid("fetch", uid, "(BODY.PEEK[])")
+    if status != "OK" or not fetched or not isinstance(fetched[0], tuple):
+        emit({"error": "message not found (it may have been read or moved)"})
+
+    msg = email.message_from_bytes(fetched[0][1])
+    result = headers_of(msg, uid)
+    result["body"] = extract_body(msg)
+    emit(result)
+
+
+def main():
+    args = sys.argv[1:]
+    if args and args[0] == "body":
+        if len(args) < 2 or not args[1].isdigit():
+            emit({"error": "usage: gmail-unread body <uid>"})
+        uid = args[1]
+    elif args:
+        emit({"error": "unknown argument: " + args[0]})
+    else:
+        uid = None
+
+    conn = connect()
+    try:
+        if uid is None:
+            list_unread(conn)
+        else:
+            fetch_body(conn, uid)
+    finally:
+        try:
+            conn.logout()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    main()

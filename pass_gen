@@ -1,0 +1,5 @@
+#!/bin/bash
+
+read -p "Enter Password Length: " length
+until s=$(tr -dc 'A-Za-z0-9!@#$' </dev/urandom | head -c $length) && [[ $s == *[@#\$\!]* && $s == *[0-9]* ]]; do :; done
+echo "$s"

@@ -1,0 +1,18 @@
+#!/bin/bash
+
+notify-send "Mouse Jiggler On"
+
+while true; do
+    hyprctl dispatch 'hl.dsp.cursor.move({ x = 6399, y = 360 })' >/dev/null
+    if [[ "$(hyprctl cursorpos)" != "6399, 360" ]]; then
+        break
+    fi
+
+    hyprctl dispatch 'hl.dsp.cursor.move({ x = 6398, y = 360 })' >/dev/null
+    if [[ "$(hyprctl cursorpos)" != "6398, 360" ]]; then
+        break
+    fi
+
+done
+
+notify-send "Mouse Jiggler Off"

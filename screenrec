@@ -1,0 +1,5 @@
+#!/bin/bash
+
+capture_region="$(slurp)" && wf-recorder \
+  -g "$capture_region" \
+  -f "$HOME/Videos/recording-$(date +%F-%H%M%S).mp4"

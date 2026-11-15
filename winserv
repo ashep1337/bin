@@ -1,1 +1,1 @@
-xfreerdp3 /v:192.168.1.98 /u:Administrator /f /dynamic-resolution
+xfreerdp3 /v:10.0.1.20 /u:ashephard /d:shephard.com /p:ashep /f /dynamic-resolution -suppress-output
