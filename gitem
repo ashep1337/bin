@@ -1,5 +1,7 @@
 #!/bin/bash
 
+branch=$(git branch --show-current)
+
 read -p "Enter your commit message here: " commit
 
-git add * | sleep 2 && git commit -m "$commit" | sleep 2 && git push origin main
+git add . && sleep 2 && git commit -m "$commit" && sleep 2 && git push origin "$branch"

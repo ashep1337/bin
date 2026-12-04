@@ -1,2 +1,18 @@
+    # Virtualenvs & Python cache (matplot/ is a full Python 3.13 venv currently tracked!)
+matplot/
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+
+    # Secrets & env files
+*.env
+.env
+.env.*
+
+    # Backups & logs
+*.bak
+*.log
+
 setdns.bak
 *.env
